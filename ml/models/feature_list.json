@@ -1,0 +1,19 @@
+[
+  "prb_usage",
+  "average_mcs",
+  "tx_brate",
+  "rx_brate",
+  "tx_pkts",
+  "rx_pkts",
+  "dl_cqi",
+  "ul_snr",
+  "dl_buff_status",
+  "sum_requested_prbs",
+  "tx_errors",
+  "rx_errors",
+  "ul_mcs",
+  "prb_util_ratio",
+  "bytes_per_prb",
+  "mcs_cqi_ratio",
+  "avg_pkt_size"
+]

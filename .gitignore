@@ -1,0 +1,25 @@
+# Large dataset directory (downloadable via get_dataset.sh)
+dataset/
+
+# Compiled ns-3 simulation framework (built via install_env.sh & setup_ns3_oran.sh)
+ns-3/
+
+# Python & Environment
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ipynb_checkpoints/
+venv/
+env/
+.env
+
+# Large model artifacts (re-generatable via ml/train_slice_classifier.py)
+*.onnx
+*.pkl
+
+# IDE and OS metadata
+.vscode/
+.idea/
+.DS_Store
+*.swp
