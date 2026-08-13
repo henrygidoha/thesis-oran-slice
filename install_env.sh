@@ -92,6 +92,10 @@ else
     echo "    [SKIP] ns3-oran already exists"
 fi
 
+# Patch API compatibility (IsPending -> IsRunning) for ns-3
+echo "    [PATCH] Patching ns3-oran API compatibility..."
+grep -l "IsPending" "$ORAN_DIR"/model/*.cc 2>/dev/null | xargs -r sed -i 's/\.IsPending()/\.IsRunning()/g' || true
+
 # ─── Bước 6: Build ns-3 + ns3-oran + ONNX ─────────────────
 echo ""
 echo ">>> [6/6] Build ns-3 (có thể mất 5-15 phút)..."

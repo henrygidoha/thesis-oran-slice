@@ -29,12 +29,13 @@ if [ ! -d "$ORAN_MODEL_DIR" ]; then
     exit 1
 fi
 
-# ─── Bước 1: Copy Logic Module vào contrib/oran/model/ ─────
+# ─── Bước 1: Copy Logic Module và Patch API vào contrib/oran/model/ ─────
 echo ""
-echo ">>> [1/4] Copy OranLmSliceClassifier vào ns3-oran..."
+echo ">>> [1/4] Copy OranLmSliceClassifier & Patch API..."
 cp "$THESIS_DIR/oran-lm-slice-classifier.h"  "$ORAN_MODEL_DIR/"
 cp "$THESIS_DIR/oran-lm-slice-classifier.cc" "$ORAN_MODEL_DIR/"
-echo "    [OK] Copied to $ORAN_MODEL_DIR"
+grep -l "IsPending" "$ORAN_MODEL_DIR"/*.cc 2>/dev/null | xargs -r sed -i 's/\.IsPending()/\.IsRunning()/g' || true
+echo "    [OK] Copied and patched $ORAN_MODEL_DIR"
 
 # ─── Bước 2: Patch CMakeLists.txt của ns3-oran ─────────────
 echo ""
