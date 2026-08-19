@@ -29,13 +29,32 @@ if [ ! -d "$ORAN_MODEL_DIR" ]; then
     exit 1
 fi
 
-# ─── Bước 1: Copy Logic Module và Patch API vào contrib/oran/model/ ─────
+# ─── Bước 1: Copy Logic Module vào contrib/oran/model/ ─────
 echo ""
 echo ">>> [1/4] Copy OranLmSliceClassifier & Patch API..."
 cp "$THESIS_DIR/oran-lm-slice-classifier.h"  "$ORAN_MODEL_DIR/"
 cp "$THESIS_DIR/oran-lm-slice-classifier.cc" "$ORAN_MODEL_DIR/"
-grep -l "IsPending" "$ORAN_MODEL_DIR"/*.cc 2>/dev/null | xargs -r sed -i 's/\.IsPending()/\.IsRunning()/g' || true
+
+# Patch 1: .IsPending() → .IsRunning() (renamed in ns-3.36)
+sed -i 's/\.IsPending()/.IsRunning()/g' "$ORAN_MODEL_DIR"/*.cc
+
+# Patch 2: MakeEnumAccessor<T> → MakeEnumAccessor (API break in ns-3.36)
+sed -i 's/MakeEnumAccessor<[^>]*>/MakeEnumAccessor/g' \
+    "$ORAN_MODEL_DIR/oran-near-rt-ric.cc" \
+    "$NS3_DIR/contrib/oran/helper/oran-helper.cc"
+
+# Patch 4: GetObject<OranReportTrigger>() → this (fixes unaggregated Object pointer query)
+sed -i 's/GetObject<OranReportTrigger>()/this/g' \
+    "$ORAN_MODEL_DIR/oran-report-trigger.cc"
+
+# Patch 5: Remove SetAttribute("Trigger", PointerValue(nullptr)) which fails in ns-3.36
+sed -i 's/m_reporter->SetAttribute("Trigger", PointerValue(nullptr));//g' \
+    "$ORAN_MODEL_DIR/oran-report-trigger.cc"
+
 echo "    [OK] Copied and patched $ORAN_MODEL_DIR"
+
+
+
 
 # ─── Bước 2: Patch CMakeLists.txt của ns3-oran ─────────────
 echo ""
