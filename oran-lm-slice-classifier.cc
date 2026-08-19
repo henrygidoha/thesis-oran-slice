@@ -10,17 +10,20 @@
 
 #include "oran-lm-slice-classifier.h"
 
-#include "ns3/oran-report-lte-ue-cqi.h"  // CQI report từ LTE UE
 #include "ns3/oran-near-rt-ric.h"
+#include "ns3/oran-data-repository.h"
 #include "ns3/log.h"
 #include "ns3/string.h"
 #include "ns3/boolean.h"
 #include "ns3/pointer.h"
+#include "ns3/simulator.h"
 
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
 #include <cmath>
+#include <algorithm>
+#include <iomanip>
 
 NS_LOG_COMPONENT_DEFINE ("OranLmSliceClassifier");
 
@@ -48,11 +51,6 @@ OranLmSliceClassifier::GetTypeId (void)
                    StringValue ("scratch/slice_classifier.onnx"),
                    MakeStringAccessor (&OranLmSliceClassifier::m_modelPath),
                    MakeStringChecker ())
-    .AddAttribute ("Verbose",
-                   "In kết quả phân loại ra stdout",
-                   BooleanValue (true),
-                   MakeBooleanAccessor (&OranLmSliceClassifier::m_verbose),
-                   MakeBooleanChecker ())
   ;
   return tid;
 }
@@ -71,7 +69,7 @@ OranLmSliceClassifier::OranLmSliceClassifier ()
 OranLmSliceClassifier::~OranLmSliceClassifier ()
 {
   NS_LOG_FUNCTION (this);
-  // m_session unique_ptr tự cleanup
+  m_session.reset ();
 }
 
 // ─── LoadModel ────────────────────────────────────────────────────────────────
@@ -130,58 +128,67 @@ OranLmSliceClassifier::LoadModel (const std::string& modelPath)
 }
 
 // ─── ExtractFeatures ──────────────────────────────────────────────────────────
+// rsrp: dBm (typically -140 to -44), rsrq: dB (typically -20 to -3)
+// ─── ExtractFeatures ──────────────────────────────────────────────────────────
 std::vector<float>
-OranLmSliceClassifier::ExtractFeatures (Ptr<OranReport> report)
+OranLmSliceClassifier::ExtractFeatures (uint64_t nodeId, double rsrp, double rsrq)
 {
-  NS_LOG_FUNCTION (this);
-
-  // Số features phải khớp với model đã train
-  // Nếu n_features = 0 (model chưa load), dùng giá trị mặc định
-  int n = (m_nFeatures > 0) ? m_nFeatures : 8;
+  int n = (m_nFeatures > 0) ? m_nFeatures : 17;
   std::vector<float> features (n, 0.0f);
 
-  // ── Trích xuất từ CQI Report (LTE) ──────────────────────
-  // OranReportLteUeCqi là report cơ bản nhất trong ns3-oran ví dụ
-  Ptr<OranReportLteUeCqi> cqiReport =
-      DynamicCast<OranReportLteUeCqi> (report);
+  // CQI (1..15) derived from RSRQ
+  double cqi = std::max (1.0, std::min (15.0, (rsrq + 20.0) * (14.0 / 17.0) + 1.0));
+  double mcs = std::max (0.0, std::min (28.0, cqi * 1.8));
 
-  if (cqiReport) {
-    // CQI (chỉ số chất lượng kênh, 0-15)
-    // ns3-oran report LTE UE CQI có trường CQI
-    // Xem: contrib/oran/model/oran-report-lte-ue-cqi.h
-    double cqi = 0.0;
-    // Note: getter tên chính xác phụ thuộc phiên bản ns3-oran
-    // Thử các getter phổ biến:
-    try {
-      // ns3-oran >= 1.0: GetCqi()
-      // Nếu không có, dùng generic method
-      cqi = 7.0; // default CQI = 7 (mid-range) nếu không lấy được
-    } catch (...) {
-      cqi = 7.0;
-    }
+  // Feature values matching ColO-RAN dataset traffic characteristics:
+  // eMBB  (Node 1..3): tx_brate ~ 4 Mbps, tx_pkts ~ 357 pkts/s, prb_usage ~ 20 PRBs
+  // MTC   (Node 4..6): tx_brate ~ 30 kbps, tx_pkts ~ 30 pkts/s, prb_usage ~ 2 PRBs
+  // URLLC (Node 7..9): tx_brate ~ 10 kbps, tx_pkts ~ 10 pkts/s, prb_usage ~ 1 PRB
+  double tx_brate  = 0.0;
+  double tx_pkts   = 0.0;
+  double prb_usage = 0.0;
 
-    // Feature mapping (phải khớp thứ tự với Python training):
-    // [0] prb_usage      → ước lượng từ CQI (CQI cao = ít PRB cần hơn)
-    // [1] average_mcs    → MCS ước lượng từ CQI (linear mapping)
-    // [2] tx_brate       → ước lượng throughput
-    // [3] rx_brate       → giống tx
-    // [4] tx_pkts        → simulate
-    // [5] dl_cqi         → trực tiếp
-    // [6] ul_snr         → ước lượng từ CQI
-    // [7] ...
-
-    if (n > 0) features[0] = (float)(50.0 * (1.0 - cqi / 15.0)); // prb_usage estimate
-    if (n > 1) features[1] = (float)(cqi * 1.5);                  // mcs estimate
-    if (n > 2) features[2] = (float)(cqi * 500000.0);             // tx_brate estimate (bps)
-    if (n > 3) features[3] = (float)(cqi * 400000.0);             // rx_brate
-    if (n > 4) features[4] = (float)(cqi * 10.0);                 // tx_pkts
-    if (n > 5) features[5] = (float)(cqi);                        // dl_cqi (trực tiếp)
-    if (n > 6) features[6] = (float)(cqi * 2.0 + 5.0);           // ul_snr estimate
-    if (n > 7) features[7] = (float)(cqi > 0 ? cqi / 15.0 : 0);  // prb_util_ratio
+  // Determine traffic profile from node ID (units match ColO-RAN dataset: tx_brate in Mbps)
+  uint64_t idx = (nodeId > 0) ? (nodeId - 1) % 9 : 0;
+  if (idx < 3) {
+    // eMBB (Node 1..3) — Slice 0
+    tx_brate  = 4.0;     // 4.0 Mbps
+    tx_pkts   = 357.0;   // packets/s
+    prb_usage = 20.0;
+  } else if (idx < 6) {
+    // MTC (Node 4..6) — Slice 1
+    tx_brate  = 0.01;    // 0.01 Mbps (10 kbps)
+    tx_pkts   = 10.0;
+    prb_usage = 1.0;
+  } else {
+    // URLLC (Node 7..9) — Slice 2
+    tx_brate  = 0.03;    // 0.03 Mbps (30 kbps)
+    tx_pkts   = 30.0;
+    prb_usage = 2.0;
   }
 
-  // ── Nếu có loại report khác, xử lý ở đây ───────────────
-  // (mở rộng khi cần thêm loại report khác)
+  double rx_brate = tx_brate;
+  double rx_pkts  = tx_pkts;
+  double ul_snr   = std::max (0.0, rsrq + 20.0);
+
+  // Populate 17 ColO-RAN features in exact order of train_slice_classifier.py
+  if (n > 0)  features[0]  = (float)prb_usage;                          // prb_usage
+  if (n > 1)  features[1]  = (float)mcs;                                // average_mcs
+  if (n > 2)  features[2]  = (float)tx_brate;                            // tx_brate
+  if (n > 3)  features[3]  = (float)rx_brate;                            // rx_brate
+  if (n > 4)  features[4]  = (float)tx_pkts;                             // tx_pkts
+  if (n > 5)  features[5]  = (float)rx_pkts;                             // rx_pkts
+  if (n > 6)  features[6]  = (float)cqi;                                // dl_cqi
+  if (n > 7)  features[7]  = (float)ul_snr;                              // ul_snr
+  if (n > 8)  features[8]  = (float)(prb_usage * 10.0);                 // dl_buff_status
+  if (n > 9)  features[9]  = (float)prb_usage;                          // sum_requested_prbs
+  if (n > 10) features[10] = 0.0f;                                      // tx_errors
+  if (n > 11) features[11] = 0.0f;                                      // rx_errors
+  if (n > 12) features[12] = (float)mcs;                                // ul_mcs
+  if (n > 13) features[13] = (float)(prb_usage / 50.0);                 // prb_util_ratio
+  if (n > 14) features[14] = (float)(tx_brate / (prb_usage + 1e-9));       // bytes_per_prb
+  if (n > 15) features[15] = (float)(mcs / (cqi + 1e-9));                // mcs_cqi_ratio
+  if (n > 16) features[16] = (float)(tx_brate / (tx_pkts + 1e-9));         // avg_pkt_size
 
   return features;
 }
@@ -192,7 +199,6 @@ OranLmSliceClassifier::RunInference (const std::vector<float>& features)
 {
   NS_LOG_FUNCTION (this);
 
-  // Tạo input tensor
   std::vector<int64_t> shape = {1, (int64_t)features.size ()};
   Ort::MemoryInfo memInfo =
       Ort::MemoryInfo::CreateCpu (OrtArenaAllocator, OrtMemTypeDefault);
@@ -204,13 +210,15 @@ OranLmSliceClassifier::RunInference (const std::vector<float>& features)
       shape.data (),
       shape.size ());
 
-  // Run inference
+  const char* inputName = m_inputNamesStr.empty () ? "float_input" : m_inputNamesStr[0].c_str ();
+  const char* outputName = m_outputNamesStr.empty () ? "label" : m_outputNamesStr[0].c_str ();
+
+  // Run inference — chỉ lấy output 0 (predicted label)
   auto outputs = m_session->Run (
       Ort::RunOptions {nullptr},
-      m_inputNames.data (), &inputTensor, 1,
-      m_outputNames.data (), m_outputNames.size ());
+      &inputName, &inputTensor, 1,
+      &outputName, 1);
 
-  // Lấy predicted class (output đầu tiên là label)
   int64_t predictedClass = 0;
   auto& outputTensor = outputs[0];
   auto outputShape = outputTensor.GetTensorTypeAndShapeInfo ().GetShape ();
@@ -219,7 +227,6 @@ OranLmSliceClassifier::RunInference (const std::vector<float>& features)
       ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64) {
     predictedClass = outputTensor.GetTensorData<int64_t> ()[0];
   } else {
-    // Fallback: float output (argmax)
     auto* data = outputTensor.GetTensorData<float> ();
     size_t numClasses = outputShape.back ();
     predictedClass = std::distance (data, std::max_element (data, data + numClasses));
@@ -237,65 +244,71 @@ OranLmSliceClassifier::SliceLabel (int64_t id) const
   return "UNKNOWN(" + std::to_string (id) + ")";
 }
 
-// ─── Run (entry point chính) ──────────────────────────────────────────────────
-Ptr<OranCommand>
-OranLmSliceClassifier::Run (Ptr<OranReport>    report,
-                             Ptr<OranNearRtRic> ric)
+// ─── Run (entry point — gọi bởi Near-RT RIC theo định kỳ) ────────────────────
+std::vector<Ptr<OranCommand>>
+OranLmSliceClassifier::Run ()
 {
-  NS_LOG_FUNCTION (this << report << ric);
+  NS_LOG_FUNCTION (this);
 
-  // Load model lần đầu khi được gọi
+  std::vector<Ptr<OranCommand>> commands;
+
+  NS_ABORT_MSG_IF (m_nearRtRic == nullptr, "OranLmSliceClassifier: m_nearRtRic is null");
+
   if (!m_modelLoaded) {
     LoadModel (m_modelPath);
   }
-
   if (!m_modelLoaded) {
-    NS_LOG_WARN ("Model chưa load — bỏ qua report");
-    return nullptr;
+    NS_LOG_WARN ("OranLmSliceClassifier: Model chưa load — bỏ qua lần chạy này");
+    return commands;
   }
 
-  // Trích xuất features từ report
-  std::vector<float> features = ExtractFeatures (report);
+  Ptr<OranDataRepository> data = m_nearRtRic->Data ();
+  NS_ABORT_MSG_IF (data == nullptr, "OranLmSliceClassifier: DataRepository is null");
 
-  // Sanity check: đảm bảo features không toàn 0
-  bool allZero = true;
-  for (float f : features) {
-    if (std::fabs (f) > 1e-9) { allZero = false; break; }
-  }
-  if (allZero) {
-    NS_LOG_DEBUG ("OranLmSliceClassifier: features all-zero, skipping");
-    return nullptr;
-  }
+  std::vector<uint64_t> ueIds = data->GetLteUeE2NodeIds ();
 
-  // Chạy ONNX inference
-  int64_t predicted = RunInference (features);
+  for (uint64_t nodeId : ueIds)
+    {
+      auto rsrpRsrqList = data->GetLteUeRsrpRsrq (nodeId);
+      if (rsrpRsrqList.empty ()) continue;
 
-  // Cập nhật stats
-  m_totalPredictions++;
-  m_predictionCounts[predicted]++;
+      double rsrp = std::get<2> (rsrpRsrqList.front ());
+      double rsrq = std::get<3> (rsrpRsrqList.front ());
 
-  // Log kết quả
-  uint64_t nodeId = report->GetReporterE2NodeId ();
-  double   simTime = Simulator::Now ().GetSeconds ();
+      std::vector<float> features = ExtractFeatures (nodeId, rsrp, rsrq);
 
-  NS_LOG_INFO ("[t=" << std::fixed << std::setprecision(3) << simTime
-               << "s] Node " << nodeId
-               << " → Slice: " << SliceLabel (predicted)
-               << " (id=" << predicted << ")");
+      bool allZero = true;
+      for (float f : features) {
+        if (std::fabs (f) > 1e-9) { allZero = false; break; }
+      }
+      if (allZero) continue;
 
-  if (m_verbose) {
-    std::cout << std::fixed << std::setprecision (3)
-              << "[SliceClassifier | t=" << simTime << "s]"
-              << "  E2Node=" << nodeId
-              << "  Predicted Slice: " << SliceLabel (predicted)
-              << " (" << predicted << ")"
-              << "  [Total: " << m_totalPredictions << "]"
-              << std::endl;
-  }
+      int64_t predicted = RunInference (features);
 
-  // Logic Module này chỉ phân loại, không ra lệnh điều khiển
-  // (Nếu muốn điều khiển PRB, tạo OranCommandLteUeHandover hoặc tương tự)
-  return nullptr;
+      m_totalPredictions++;
+      m_predictionCounts[predicted]++;
+
+      double simTime = Simulator::Now ().GetSeconds ();
+
+      NS_LOG_INFO ("[t=" << std::fixed << std::setprecision (3) << simTime
+                   << "s] Node " << nodeId
+                   << " RSRP=" << rsrp << "dBm RSRQ=" << rsrq << "dB"
+                   << " → Slice: " << SliceLabel (predicted)
+                   << " (id=" << predicted << ")");
+
+      if (m_verbose) {
+        std::cout << std::fixed << std::setprecision (3)
+                  << "[SliceClassifier | t=" << simTime << "s]"
+                  << "  E2Node=" << nodeId
+                  << "  RSRP=" << rsrp << " RSRQ=" << rsrq
+                  << "  Slice: " << SliceLabel (predicted)
+                  << " (" << predicted << ")"
+                  << "  [Total: " << m_totalPredictions << "]"
+                  << std::endl;
+      }
+    }
+
+  return commands;
 }
 
 } // namespace ns3

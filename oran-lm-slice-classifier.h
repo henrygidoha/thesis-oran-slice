@@ -60,20 +60,17 @@ public:
    */
   ~OranLmSliceClassifier () override;
 
-protected:
+public:
   /**
-   * \brief Hàm chính: nhận report từ RIC, trả về Command (hoặc nullptr).
+   * \brief Hàm chính: truy vấn report từ RIC data repo, phân loại slice,
+   *        trả về danh sách lệnh (rỗng — LM này chỉ classify).
    *
-   * Đây là entry point của Logic Module, gọi mỗi khi RIC nhận được
-   * một report mới từ E2 node.
+   * Được gọi định kỳ bởi Near-RT RIC theo LmQueryInterval.
+   * Data được lấy qua m_nearRtRic->Data() (set bởi base class OranLm).
    *
-   * \param report  Report nhận từ UE/gNB
-   * \param ric     Con trỏ tới Near-RT RIC
-   * \return nullptr (LM này chỉ classify, không ra lệnh điều khiển)
+   * \return vector rỗng (không có lệnh điều khiển)
    */
-  Ptr<OranCommand> Run (
-    Ptr<OranReport>   report,
-    Ptr<OranNearRtRic> ric) override;
+  std::vector<Ptr<OranCommand>> Run () override;
 
 private:
   /**
@@ -87,7 +84,7 @@ private:
    * \param report Report đầu vào
    * \return Vector<float> chứa feature values
    */
-  std::vector<float> ExtractFeatures (Ptr<OranReport> report);
+  std::vector<float> ExtractFeatures (uint64_t nodeId, double rsrp, double rsrq);
 
   /**
    * \brief Chạy ONNX inference với feature vector.
@@ -117,7 +114,7 @@ private:
 
   // ─── Attributes (settable via SetAttribute) ────────────
   std::string m_modelPath;   // Path to .onnx file
-  bool        m_verbose;     // Print predictions to stdout
+  // Note: m_verbose is inherited (protected) from OranLm base class
   bool        m_modelLoaded; // Flag: model đã load thành công chưa
 
   // ─── Stats theo dõi ────────────────────────────────────

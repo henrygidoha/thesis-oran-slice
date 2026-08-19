@@ -30,11 +30,12 @@
 #include "ns3/applications-module.h"
 #include "ns3/flow-monitor-module.h"
 #include "ns3/point-to-point-module.h"
+#include <iomanip>
 
 // ns3-oran modules
 #include "ns3/oran-module.h"
 // Custom Logic Module (phải copy vào contrib/oran/model/)
-#include "oran-lm-slice-classifier.h"
+#include "ns3/oran-lm-slice-classifier.h"
 
 using namespace ns3;
 
@@ -145,6 +146,10 @@ int main (int argc, char *argv[])
   p2p.SetDeviceAttribute ("DataRate", DataRateValue (DataRate ("100Gb/s")));
   p2p.SetChannelAttribute ("Delay",   TimeValue (MilliSeconds (1)));
 
+  // Internet stack cho remote host phải install TRƯỚC khi assign IP
+  InternetStackHelper internet;
+  internet.Install (remoteHost);
+
   NetDeviceContainer internetDevices = p2p.Install (pgw, remoteHost.Get (0));
   Ipv4AddressHelper ipv4h;
   ipv4h.SetBase ("1.0.0.0", "255.0.0.0");
@@ -180,7 +185,6 @@ int main (int argc, char *argv[])
   NetDeviceContainer ueLteDevs  = lteHelper->InstallUeDevice (ueNodes);
 
   // Internet stack cho UE
-  InternetStackHelper internet;
   internet.Install (ueNodes);
   Ipv4InterfaceContainer ueIpIfaces = epcHelper->AssignUeIpv4Address (ueLteDevs);
 
@@ -215,28 +219,45 @@ int main (int argc, char *argv[])
   // ── O-RAN Near-RT RIC (ns3-oran) ────────────────────────
   NS_LOG_INFO (">>> Khởi tạo O-RAN Near-RT RIC...");
 
+  // Xóa database file cũ nếu có (tránh lỗi SQLite append database)
+  std::remove ("oran-slice-data.db");
+
   // Tạo Data Repository (lưu trữ reports)
   Ptr<OranDataRepository> dataRepo = CreateObject<OranDataRepositorySqlite> ();
   dataRepo->SetAttribute ("DatabaseFile", StringValue ("oran-slice-data.db"));
 
-  // Tạo Logic Module — ONNX Slice Classifier (đây là phần quan trọng nhất!)
+  // Tạo Logic Module — ONNX Slice Classifier
   Ptr<OranLmSliceClassifier> lm = CreateObject<OranLmSliceClassifier> ();
   lm->SetAttribute ("ModelPath", StringValue (modelPath));
-  lm->SetAttribute ("Verbose",   BooleanValue (verbose));
+
+  // Tạo Conflict Mitigation Module
+  Ptr<OranCmm> cmm = CreateObject<OranCmmNoop> ();
+
+  // Tạo Near-RT RIC E2 Terminator
+  Ptr<OranNearRtRicE2Terminator> ricE2Terminator = CreateObject<OranNearRtRicE2Terminator> ();
 
   // Tạo Near-RT RIC
   Ptr<OranNearRtRic> ric = CreateObject<OranNearRtRic> ();
+
+  // Link components together
+  lm->SetAttribute ("NearRtRic", PointerValue (ric));
+  cmm->SetAttribute ("NearRtRic", PointerValue (ric));
+  ricE2Terminator->SetAttribute ("NearRtRic", PointerValue (ric));
+  ricE2Terminator->SetAttribute ("DataRepository", PointerValue (dataRepo));
+
   ric->SetAttribute ("DataRepository", PointerValue (dataRepo));
-  ric->SetLogicModule (lm);
+  ric->SetAttribute ("DefaultLogicModule", PointerValue (lm));
+  ric->SetAttribute ("ConflictMitigationModule", PointerValue (cmm));
+  ric->SetAttribute ("E2Terminator", PointerValue (ricE2Terminator));
   ric->SetAttribute ("E2NodeInactivityThreshold", TimeValue (Seconds (2.0)));
-  ric->SetAttribute ("LmQueryInterval",            TimeValue (MilliSeconds (500)));
+  ric->SetAttribute ("LmQueryInterval", TimeValue (MilliSeconds (500)));
 
   // ── Tạo E2 Termination + Reporter cho mỗi UE ────────────
   NS_LOG_INFO (">>> Gắn E2 reporter cho " << nUe << " UEs...");
   
   for (uint32_t i = 0; i < nUe; ++i) {
     Ptr<Node> ue = ueNodes.Get (i);
-    
+
     // E2 termination
     Ptr<OranE2NodeTerminatorLteUe> terminator =
         CreateObject<OranE2NodeTerminatorLteUe> ();
@@ -246,14 +267,39 @@ int main (int argc, char *argv[])
     terminator->SetAttribute ("SendIntervalRv",
         StringValue ("ns3::ConstantRandomVariable[Constant=0.5]")); // report mỗi 500ms
 
-    // Reporter CQI
-    Ptr<OranReporterLteUeCqi> cqiReporter = CreateObject<OranReporterLteUeCqi> ();
-    terminator->AddReporter (cqiReporter);
+    // Location reporter
+    Ptr<OranReporterLocation> locationReporter = CreateObject<OranReporterLocation> ();
+    locationReporter->SetAttribute ("Terminator", PointerValue (terminator));
 
-    // Gắn vào UE node
-    ue->AddApplication (terminator);
-    terminator->SetStartTime (Seconds (1.5));
-    terminator->SetStopTime  (Seconds (simTime));
+    // Cell Info reporter (bắt buộc để RIC nhận registration report từ UE)
+    Ptr<OranReporterLteUeCellInfo> cellInfoReporter = CreateObject<OranReporterLteUeCellInfo> ();
+    cellInfoReporter->SetAttribute ("Terminator", PointerValue (terminator));
+    cellInfoReporter->SetAttribute ("Trigger",
+        StringValue ("ns3::OranReportTriggerLteUeHandover[InitialReport=true]"));
+
+    // Reporter RSRP/RSRQ
+    Ptr<OranReporterLteUeRsrpRsrq> rsrpReporter = CreateObject<OranReporterLteUeRsrpRsrq> ();
+    rsrpReporter->SetAttribute ("Terminator", PointerValue (terminator));
+
+    // Connect trace from LTE UE PHY to reporter
+    for (uint32_t devIdx = 0; devIdx < ue->GetNDevices (); devIdx++) {
+      Ptr<LteUeNetDevice> ueDev = ue->GetDevice (devIdx)->GetObject<LteUeNetDevice> ();
+      if (ueDev) {
+        Ptr<LteUePhy> uePhy = ueDev->GetPhy ();
+        uePhy->TraceConnectWithoutContext (
+            "ReportUeMeasurements",
+            MakeCallback (&ns3::OranReporterLteUeRsrpRsrq::ReportRsrpRsrq, rsrpReporter));
+      }
+    }
+
+    terminator->AddReporter (locationReporter);
+    terminator->AddReporter (cellInfoReporter);
+    terminator->AddReporter (rsrpReporter);
+
+    // Gắn terminator vào UE node và schedule Activate/Deactivate
+    terminator->Attach (ue);
+    Simulator::Schedule (Seconds (1.0),  &OranE2NodeTerminatorLteUe::Activate,   terminator);
+    Simulator::Schedule (Seconds (simTime), &OranE2NodeTerminatorLteUe::Deactivate, terminator);
   }
 
   // ── Khởi động RIC ───────────────────────────────────────
@@ -262,7 +308,7 @@ int main (int argc, char *argv[])
 
   // ── Flow Monitor (thu thập thống kê throughput) ─────────
   FlowMonitorHelper flowmon;
-  Ptr<FlowMonitor> monitor = flowmon.Install (ueNodes);
+  Ptr<FlowMonitor> monitor = flowmon.InstallAll ();
 
   // ── In cấu hình ground-truth slice ──────────────────────
   if (verbose) {

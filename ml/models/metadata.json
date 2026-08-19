@@ -1,0 +1,50 @@
+{
+  "best_model": "XGBoost",
+  "features": [
+    "prb_usage",
+    "average_mcs",
+    "tx_brate",
+    "rx_brate",
+    "tx_pkts",
+    "rx_pkts",
+    "dl_cqi",
+    "ul_snr",
+    "dl_buff_status",
+    "sum_requested_prbs",
+    "tx_errors",
+    "rx_errors",
+    "ul_mcs",
+    "prb_util_ratio",
+    "bytes_per_prb",
+    "mcs_cqi_ratio",
+    "avg_pkt_size"
+  ],
+  "n_features": 17,
+  "slice_mapping": {
+    "0": "eMBB",
+    "1": "MTC",
+    "2": "URLLC"
+  },
+  "results": {
+    "XGBoost": {
+      "accuracy": 0.9016,
+      "cv_mean": 0.90485,
+      "cv_std": 0.0023050894776558955,
+      "roc_auc": 0.9877225424736323
+    },
+    "RandomForest": {
+      "accuracy": 0.8975,
+      "cv_mean": 0.9025875000000001,
+      "cv_std": 0.0014391837964624382,
+      "roc_auc": 0.9863832314233477
+    },
+    "LogisticRegression": {
+      "accuracy": 0.85895,
+      "cv_mean": 0.8593375000000002,
+      "cv_std": 0.0019282440198273411,
+      "roc_auc": 0.9728397356199485
+    }
+  },
+  "dataset": "ColO-RAN (wineslab/colosseum-oran-coloran-dataset)",
+  "paper": "Polese et al., ColO-RAN, IEEE TMC 2022"
+}
